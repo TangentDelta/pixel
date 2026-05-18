@@ -1,0 +1,186 @@
+- 32-bit integer data types
+- Stack-based machine
+- Internal engine registers
+	- GP - Glyph Pointer
+		- Default value: 0
+		- The next glyph to be executed. Automatically gets incremented at the end of an engine step
+	- RP - Return Pointer
+		- Default value: 0
+		- The return value when executing a subroutine (bound glyph)
+		- The return glyph `]` loads GP with the value of RP
+	- SP - Stack Pointer
+		- Default value: Stack size minus 1
+		- Points to the next free cell in the stack
+		- Pushing a new value to the stack stores the value in the cell currently indexed by SP and then decrements SP
+		- Pulling a value off of the stack increments SP and then returns the value in the cell indexed by the new value of SP
+	- FI - Frame Index
+		- Default value: 0
+		- The index of the current frame being evaluated
+		- Increments by 1 before the start of every LED loop (light loop?)
+	- LI - LED (Light?) Index
+		- Default value: 0
+		- The index of the current LED that the expression is being evaluated for
+		- Increments by 1 for every evaluation of the LED loop (light loop?). When it reaches the number of LEDs in the string, execution for the current frame is halted
+	- FSO - Frame Setup Offset
+		- Default value: 0
+		- The offset into the expression for the start of the frame
+		- Before execution begins, if `fso_set` is true, FSO is loaded into GP
+			- If `fo_set` is false, FLO is loaded into GP instead
+		- The `;` glyph loads FSO with the current value of GP
+		- Dev note: I'm not sure what a better name for this would be. Everything before this offset is "setup code" that only gets run once.
+			- "Frame Setup Offset" seems like a good name for now
+	- FLO - Frame Loop Offset
+		- Default value: 0
+		- The offset into the epxpression for the start of the LED loop
+		- At the end of execution, if LI is not equal to the number of LEDs in the string, FLO is loaded into GP, LI is incremented, and execution resumes.
+		- The `:` glyph loads FLO with the current value of GP
+			- Dev note: I haven't experimented with this yet, but this should allow for some interesting conditional looping when combines with skip
+- Internal engine flags
+	- `fso_set` - Frame Setup Offset Set
+		- Default value: false
+		- Used to indicate that frame setup code is present
+		- The `;` glyph sets this to true, along with loading FSO with the contents of GP
+		- Before execution begins, if this flag is true, FSO is loaded into GP
+			- If false, FLO is loaded into GP instead
+	- `frame_complete` - Frame Complete
+		- Default value: false
+		- Gets set to true in the end of execution operation if LI is equal to the number of LEDs, indicating the frame has been completed
+	- `nested` - Nested
+		- The expression being evaluated is inside of a subroutine
+		- If a bound glyph (a glyph with a user-defined subroutine bound to it) is encountered and this flag is set, treat it as unbound
+		- If a bound glyph is encountered and this flag is not set, the offset bound to the glyph is transferred to GP
+		- The `]` "return" glyph resets this flag back to false
+- 32-deep data stack
+	- The stack grows downwards.
+	- Any operation that overflows the stack wraps back around
+	- Any operation that underflows the stack just pulls 0
+	- Dev note: Maybe a smaller stack? would depend on the platform
+- Glyph binding dictionary
+	- A dictionary mapping an ASCII character to an offset within the expression
+	- 16 slots for bound glyphs
+	- Glyph `\0` reserved to indicate an empty entry
+- Single-deep recursion
+	- Enough to allow for code reuse but not enough to get carried away with subroutines
+	- A subroutine can be "bound" to a symbol using the `[` "bind" glyph
+	- When a bound glyph is encountered, the value of GP is transferred to RP and GP is loaded with the offset of the bound glyph
+	- `A[subroutine code goes here] :A`
+- 16 global scratchpad registers
+	- Allows for quickly stashing and retrieving data
+	- Only get wiped during an engine "reset" before execution begins
+	- Attempting to access register addresses beyond register 0xf will access engine and machine specific registers
+		- Dev note: For example, if I wanted to write an expression for an LED pattern that responds to sound. I could have a machine register that holds the peak loudness from the previous timeframe.
+		- Dev note: Not yet implemented. I'm not entirely sure accessing machine-specific data in this way would be for the best.
+- Special helper registers
+	- 0x40 - LED count (R/W)
+		- The number of LEDs in the string
+	- 0x50 - Sine (R/W)
+		- Write a value mapping 0-255 to 0-360 degrees
+		- Read the result of a sine lookup of that value, mapping 0-128-255 to -1-0-1
+	- 0x51 - Random (R)
+		- A new and exciting random number
+- Single-character operations
+	- Operations are called "glyphs"
+	- All unrecognized characters are completely ignored
+	- Any "illegal" operation returns 0 or is just completely skipped
+	- Uppercase characters are reserved for comments
+		- Dev note: Maybe move comments to preprocessor? Having access to uppercase glyphs would allow for some interesting experimentation
+	- Unused letters (keeping track for future use):
+		- `h j k m n q t v x y z`
+	- Unused symbols (keeping track for future use):
+		- `(tick)#${}\'",`
+- Glyphs
+	- `i ( -- i )` Push LED index
+	- `;` Frame setup demarcation. Loads FSO with the contents of GP and sets `fso_set` to true
+		- Everything before this glyph is treated as single-run setup code that only runs once after a reset operation
+		- Everything after this glyph is run before the start of every frame
+		- If this glyph is not present, frame execution starts immediately at the `:` glyph instead
+		- Dev note: If this sets the outer loop offset to `gp+1` then I wouldn't need the outer loop set flag when reaching the end of the loop
+	- `: ( -- f )` Frame loop demarcation. Pushes the current frame counter to the stack, loads FLO with the contents of GP.
+		- If this glyph isn't present, GP is loaded with 0
+	- `0-9,a-f ( -- x )` Digit. Pushes the numeric value of the digit to the stack. If the previously executed glyph was also a digit, shifts the contents of the top of stack to the left 4 bits and or's the value of itself with the top of stack.
+		- This allows for compact fast number composition.
+		- Can only compose hexadecimal numbers
+		- Dev note: Maybe add a glyph to convert BCD integers? I kind of like the idea of keeping it "quirky" and "minimal", and forcing people to use hex.
+	- `_ ( -- )` Null digit. Acts like a digit with no value. Doesn't manipulate the stack. Sets the digit flag if it is unset.
+		- Can be used to shift new digits into whatever is on top of the stack.
+		- Can also be used as a means to group digits for ease of reading
+	- `+ ( x y -- z )` Sum the top two numbers on the stack, pushing the result
+	- `- ( x y -- z )` Subtract the top of stack from the second top of stack, pushing the result
+	- `* ( x y -- z )` Product the top two numbers on the stack, pushing the result
+	- `^ ( x y -- z )` Exclusive or the top two numbers on the stack, pushing the result
+	- `% ( x y -- z )` Divide the second value on the stack by the top value on the stack and push the remainder (modulo)
+	- `/ ( x y -- z )` Divide the second value on the stack by the top value on the stack, dropping the remainder
+	- `| ( x y -- z )` Bitwise or the top two numbers on the stack, pushing the result
+	- `& ( x y -- z )` Bitwise and the top two numbers on the stack, pushing the result
+	- `~ ( x -- z )` Bitwise invert the top of stack
+	- `> ( x y -- z )` Shift x right by amount y
+	- `< ( x y -- z )` Shift x left by amount y
+	- `= ( x y -- z )` Equality. Pushes TRUE (0xffffffff) if the two values on top of the stack are equal. Otherwise pushes FALSE (0x00000000).
+	- `l ( x y -- z)` Less than. Pushes TRUE (0xffffffff) if the second value on the stack is less than the top value on the stack
+		- x < y -> x y <
+	- `g ( x y -- z )` Greather than. Pushes TRUE (0xffffffff) if the second value on the stack is greater than the top value on the stack
+		- x > y -> x y >
+	- `@ ( addr -- x )`Fetch a number from a scratchpad register
+	- `! ( x addr -- )` Store a number to a scratchpad register
+	- `w ( i_led -- i_palette )` "Was". Pushes the palette index of the LED at the index on top of the stack from the previous frame
+	- `o ( x y -- x y x )` "Over". Duplicate the second value on the stack
+	- `u ( x -- x x )` "dUp". Duplicate the top of stack
+	- `s ( x y -- y x )` "Swap". Swap the top of stack with the second value on the stack
+	- `r ( x y z -- y z x )` "Rotate". Rotates the third item on the stack to the top
+	- `(` "Skip". If the value on top of the stack is false (0x00000000), skips over glyphs until it finds a matching `)` glyph.
+		- During the "skip" operation, any `(` glyphs encountered increment a "skip" counter. `)` glyphs decrement this counter. If a `)` glyph is encountered and the "skip" counter is 0, execution begins again
+		- Dev note: An easier way to do "else" would be appreciated.
+	- `)` Doesn't do anything if executed on its own
+	- `?` Else. If in a skipping state and the "skip" counter is 0 when this glyph is encountered, execution is resumed at this point. Otherwise if in a normal executing state, acts as a non-conditional skip glyph that tries to find a matching `)` to resume execution.
+	- `[` "Bind". Binds a subroutine to a symbol, creating a bound glyph
+		- Stores the symbol preceding it and the current value of GP to the next free slot in the binding dictionary
+		- Skips over everything until a matching `]` (return) glyph is encountered
+	- `]` "Return". Subroutine return
+		- Loads GP with the value of RP
+	- `\0` NULL. End of expression terminator
+		- Performs an "End of execution" operation
+	- `.` End.
+		- Performs an "End of execution" operation
+		- Useful for terminating the expression early
+	- `p ( .. k4 k3 k2 k1 n -- )` Build and set the palette. Each key has the position in the most-significant byte followed by red, green, and blue. The value on top of the stack is the number of keys
+		- Examples:
+			- "rainbow" `00_FF0000 2A_FF7F00 55_FFFF00 7F_00FF00 AA_00FFFF D4_0000FF FF_FF0000 7p`
+		- Dev note: This feels like something that could cause Very Bad things to happen if it got used in the main frame loop with a ridiculously high key count. 
+			- I already added a size check
+			- I was thinking about adding a "palette_set" flag that gets cleared on reset and set by this glyph. This glyph is skipped if it is set
+- Glyphs without a symbol yet
+	- `PREV ( -- i )` Pushes the previous palette index for the current inner loop index
+		- I imagine this could be used for some fading effects. Comet tails that are trivial to implement by just getting the previous index and decrementing it
+		- When used in the initialization code just returns 0
+		- When used in the outer loop, returns the previous palette index of the last inner index
+		- Dev note: This seems like something that could take up a lot of memory. Maybe it just loads the color value out of the LED string buffer for the current LED index?
+			- Maybe another glyph can pull from the LED string buffer for an arbitrary index? 
+	- `RAND ( -- n )` Pushes a random integer between 0x00000000 and 0xFFFFFFFF. Just mask off what you need.
+		- Dev note: This could be implemented by the programmer with a simple LFSR that uses a register page
+	- `SCALE ( value numerator denominator -- scaled )` Performs the operation `(value * numerator) / denominator` to scale a value.
+		- Dev note: Seems like an easy way to work around the floating point limitations and create a scaled value
+		- Dev note: This also feels extremely complex and doesn't fit in with the rest of the comparatively simple glyphs. I need to come up with some code examples for an easy alternative
+- Pre-processor Glyphs
+	- `#` Comment. Everything after this glyph is ignored until a newline is encountered
+- Reset operation
+	- Glyph Pointer, Stack Pointer, LED index, FI, LI, FSO, FLO, and all registers are reset.
+	- Palette is loaded with default "rainbow" palette
+- End of execution operation
+	- The value pulled off of the stack is used to set the color of the LED indexed by LI
+		- If there's nothing on the stack, 0 is pulled
+		- The lower 8 bits index the palette by default. The color at the indexed position in the palette is what the LED is set to
+	- LI is incremented by 1
+	- If LI is less than the number of LEDs in the string, the engine is prepped to begin executing again so that the frame can be completed
+		- The stack is completely cleared
+		- The contents of FLO are loaded into GP
+	- If LI is equal to the number of LEDs, the frame is complete and things need to be wrapped up
+		- The stack is completely cleared
+		- 0 is loaded into LI
+		- FI is incremented
+		- The LED handler is told to show the LED buffer
+		- If the flag `fso_set` is true, GP is loaded with the contents of FSO
+		- If the flag `fso_set` is false, GP is loaded with the contents of FLO
+- Execution
+	- The following occurs while `frame_completed` is false
+		- The glyph pointed to by GP is evaluated
+		- GP is incremented
